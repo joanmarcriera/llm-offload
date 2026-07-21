@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# llmx — thin CLI wrapper for Marc's LiteLLM gateway at http://192.168.0.5:30400
+# Requires: bash, curl, python3 (stdlib only — no jq)
+# Auth key loaded from ~/.tokens via eval "$(grep '^export LITELLM_API_KEY' ~/.tokens)"
+
+set -euo pipefail
+
+GATEWAY_LAN="http://192.168.0.5:30400"          # TrueNAS on the home LAN
+GATEWAY_TS="http://100.74.249.51:30400"         # same box via Tailscale (works remotely)
+GATEWAY="${LLMX_GATEWAY:-}"                     # explicit override wins
+DEFAULT_MODEL="auto"
+DEFAULT_MAX_TOKENS=2048
+TIMEOUT=600
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+die() { echo "llmx error: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+llmx — chat via Marc's LiteLLM gateway (LAN: 192.168.0.5:30400, remote via Tailscale)
+
+USAGE
+  llmx [OPTIONS] "prompt"
+  echo "context" | llmx [OPTIONS] "prompt"
+
+OPTIONS
+  -m MODEL        Gateway model alias (default: auto)
+                  aliases: auto, local, gemini-flash, groq-llama-70b,
+                           nvidia-llama-70b, cerebras-gpt-oss-120b, openrouter-free,
+                           mistral-small, github-gpt4o-mini, kimi, minimax,
+                           sambanova-llama-70b  (llmx --models for the live list)
+  -f FILE         Append file contents as context (repeatable)
+  -s SYSPROMPT    System prompt
+  -t MAXTOK       Max tokens (default: 2048)
+  --models        List available model aliases and exit
+  --help          Show this help
+
+EXAMPLES
+  llmx "Summarise this in 3 bullet points"
+  llmx -m local "Draft a commit message for this diff" -f changes.diff
+  llmx -m gemini-flash -s "You are a translator" "Translate to Spanish: Hello world"
+  git diff HEAD~1 | llmx -m local "Write a conventional commit message for this diff"
+  llmx --models
+
+GATEWAY NOTES
+  auto  = load-balanced free cloud tiers; providers MAY train on inputs
+  local = Ollama on local RTX 4060; private, never leaves the LAN/tailnet
+  Reaches the gateway on the LAN when home, via Tailscale when away
+  (needs Tailscale connected). Override endpoint with LLMX_GATEWAY=http://host:port.
+
+AUTH
+  Key is read from ~/.tokens. Never echoed or logged.
+EOF
+  exit 0
+}
+
+load_key() {
+  # Load LITELLM_API_KEY without sourcing the whole file (one line may be malformed)
+  eval "$(grep '^export LITELLM_API_KEY' ~/.tokens 2>/dev/null)" 2>/dev/null || true
+  [[ -n "${LITELLM_API_KEY:-}" ]] || die "LITELLM_API_KEY not found in ~/.tokens"
+}
+
+pick_gateway() {
+  # LAN first (instant at home), Tailscale as remote fallback, LLMX_GATEWAY overrides both
+  [[ -n "$GATEWAY" ]] && return
+  if curl -s -o /dev/null --connect-timeout 2 --max-time 4 "$GATEWAY_LAN/health/liveliness"; then
+    GATEWAY="$GATEWAY_LAN"
+  elif curl -s -o /dev/null --connect-timeout 5 --max-time 10 "$GATEWAY_TS/health/liveliness"; then
+    GATEWAY="$GATEWAY_TS"
+  else
+    die "gateway unreachable via LAN ($GATEWAY_LAN) and Tailscale ($GATEWAY_TS) — is Tailscale connected and TrueNAS up?"
+  fi
+}
+
+curl_gateway() {
+  local http_code body tmp
+  tmp=$(mktemp)
+  # Write body to tmp, capture HTTP code separately
+  http_code=$(curl -s -o "$tmp" -w "%{http_code}" \
+    --max-time "$TIMEOUT" \
+    --connect-timeout 10 \
+    "$@") || {
+    rm -f "$tmp"
+    die "Network error reaching $GATEWAY — check the LAN or Tailscale connection."
+  }
+  body=$(cat "$tmp"); rm -f "$tmp"
+  if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
+    local msg
+    msg=$(python3 -c "
+import sys, json
+try:
+    d = json.loads(sys.stdin.read())
+    print(d.get('error', {}).get('message', '') or d.get('detail', '') or str(d))
+except Exception:
+    print(sys.stdin.read())
+" <<< "$body" 2>/dev/null || echo "$body")
+    die "HTTP $http_code from gateway: $msg"
+  fi
+  echo "$body"
+}
+
+list_models() {
+  load_key
+  pick_gateway
+  local body
+  body=$(curl_gateway \
+    -H "Authorization: Bearer $LITELLM_API_KEY" \
+    "$GATEWAY/v1/models")
+  python3 -c "
+import sys, json
+data = json.loads(sys.stdin.read())
+ids = sorted(m['id'] for m in data.get('data', []))
+for i in ids:
+    print(i)
+" <<< "$body"
+}
+
+# ── argument parsing ──────────────────────────────────────────────────────────
+
+MODEL="$DEFAULT_MODEL"
+MAX_TOKENS="$DEFAULT_MAX_TOKENS"
+SYSTEM_PROMPT=""
+FILES=()
+PROMPT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --help|-h) usage ;;
+    --models)  list_models; exit 0 ;;
+    -m) shift; [[ $# -gt 0 ]] || die "-m requires a model alias"; MODEL="$1" ;;
+    -s) shift; [[ $# -gt 0 ]] || die "-s requires a system prompt"; SYSTEM_PROMPT="$1" ;;
+    -t) shift; [[ $# -gt 0 ]] || die "-t requires a number"; MAX_TOKENS="$1" ;;
+    -f)
+      shift; [[ $# -gt 0 ]] || die "-f requires a filename"
+      [[ -f "$1" ]] || die "file not found: $1"
+      FILES+=("$1")
+      ;;
+    --) shift; PROMPT="$*"; break ;;
+    -*) die "Unknown option: $1 (try --help)" ;;
+    *)  PROMPT="$1" ;;
+  esac
+  shift
+done
+
+[[ -n "$PROMPT" ]] || die "No prompt supplied. Usage: llmx \"your prompt\" (try --help)"
+
+# ── build user message content ────────────────────────────────────────────────
+
+USER_CONTENT="$PROMPT"
+
+# Piped stdin — pipes/file redirects only, and wait max 2s for the first byte
+# so an idle inherited pipe (e.g. from an agent harness) can't hang us forever.
+if [[ -p /dev/stdin || -f /dev/stdin ]]; then
+  stdin_data=$(python3 -c '
+import sys, select
+r, _, _ = select.select([sys.stdin], [], [], 2)
+sys.stdout.write(sys.stdin.read() if r else "")
+')
+  if [[ -n "$stdin_data" ]]; then
+    USER_CONTENT="$USER_CONTENT
+
+--- stdin ---
+$stdin_data
+--- end stdin ---"
+  fi
+fi
+
+# Appended files
+for f in "${FILES[@]}"; do
+  file_data=$(cat "$f")
+  USER_CONTENT="$USER_CONTENT
+
+--- file: $f ---
+$file_data
+--- end file: $f ---"
+done
+
+# ── build JSON payload and call ───────────────────────────────────────────────
+
+load_key
+pick_gateway
+
+PAYLOAD=$(python3 -c "
+import sys, json
+
+model        = sys.argv[1]
+max_tokens   = int(sys.argv[2])
+system_prompt = sys.argv[3]
+user_content  = sys.argv[4]
+
+messages = []
+if system_prompt:
+    messages.append({'role': 'system', 'content': system_prompt})
+messages.append({'role': 'user', 'content': user_content})
+
+payload = {
+    'model': model,
+    'messages': messages,
+    'max_tokens': max_tokens,
+}
+print(json.dumps(payload))
+" "$MODEL" "$MAX_TOKENS" "$SYSTEM_PROMPT" "$USER_CONTENT")
+
+RESPONSE=$(curl_gateway \
+  -X POST \
+  -H "Authorization: Bearer $LITELLM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" \
+  "$GATEWAY/v1/chat/completions")
+
+python3 -c "
+import sys, json
+data = json.loads(sys.stdin.read())
+try:
+    text = data['choices'][0]['message']['content']
+    print(text)
+except (KeyError, IndexError) as e:
+    print('llmx error: unexpected response shape:', data, file=sys.stderr)
+    sys.exit(1)
+" <<< "$RESPONSE"
